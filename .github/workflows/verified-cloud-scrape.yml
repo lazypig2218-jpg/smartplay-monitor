@@ -1,0 +1,97 @@
+name: Verified cloud release list
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verified-cloud-scrape.yml']
+  schedule:
+    # Hong Kong 02:07, 04:07, 06:15, 06:30 and 07:10.
+    - cron: '7 18,20 * * *'
+    - cron: '15,30 22 * * *'
+    - cron: '10 23 * * *'
+
+permissions: {}
+concurrency:
+  group: official-cloud-release-import
+  cancel-in-progress: false
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read all pages from the public cancellation list
+        shell: python
+        run: |
+          import hashlib, http.client, json, os
+          from pathlib import Path
+          rows = []
+          for page in range(1, 51):
+              conn = http.client.HTTPSConnection("www.smartplay.lcsd.gov.hk", timeout=30)
+              try:
+                  path = "/rest/facility/api/v1/publ/fac-book-release-log/list"
+                  conn.request("GET", f"{path}?pageNum={page}&pageSize=3000",
+                               headers={"Accept": "application/json", "Accept-Language": "zh-HK"})
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      raise SystemExit(f"Official HTTP {response.status}; no import")
+                  payload = json.load(response)
+              finally:
+                  conn.close()
+              data = payload.get("data")
+              if str(payload.get("code")) != "0" or not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                  raise SystemExit("Official API did not return a release list; no import")
+              if page == 1:
+                  total, pages = data["total"], data["pages"]
+              if (type(total) is not int or total < 0 or type(pages) is not int or not 0 <= pages <= 50
+                      or (pages == 0 and total != 0)
+                      or (data["current"], data["total"], data["pages"]) != (page, total, pages)):
+                  raise SystemExit("Official pagination changed; no import")
+              rows.extend(data["list"])
+              if page >= pages:
+                  break
+          if len(rows) != total:
+              raise SystemExit("Incomplete official release list; no import")
+          body = json.dumps({"feed": rows, "expected": total}, ensure_ascii=False).encode()
+          Path(os.environ["RUNNER_TEMP"], "release-list.json").write_bytes(body)
+          print(f"Official list: {total} rows, {pages} pages, SHA-256 {hashlib.sha256(body).hexdigest()}")
+
+      - name: Verify import in SmartPlay and record the acknowledgement
+        shell: python
+        env:
+          SMARTPLAY_DB_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SMARTPLAY_DB_URL: ${{ secrets.SUPABASE_URL }}
+        run: |
+          import http.client, json, os
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          host = "zlxewuuovsincgjdhwdj.supabase.co"
+          key = os.environ["SMARTPLAY_DB_KEY"]
+          if not key or os.environ["SMARTPLAY_DB_URL"].rstrip("/") != "https://" + host:
+              raise SystemExit("Missing or incorrect SmartPlay project credentials")
+          body = Path(os.environ["RUNNER_TEMP"], "release-list.json").read_bytes()
+          headers = {"Content-Type": "application/json", "apikey": key}
+          if not key.startswith("sb_secret_"):
+              headers["Authorization"] = "Bearer " + key
+          conn = http.client.HTTPSConnection(host, timeout=70)
+          try:
+              conn.request("POST", "/rest/v1/rpc/import_smartplay_feed", body=body, headers=headers)
+              result = conn.getresponse()
+              if result.status != 200:
+                  raise SystemExit(f"SmartPlay import HTTP {result.status}; check database runs")
+              receipt = json.load(result)
+              ack = datetime.now(timezone.utc)
+          finally:
+              conn.close()
+          source = json.loads(body)
+          hk = timezone(timedelta(hours=8))
+          day = datetime.fromisoformat(receipt["snapshot"]).astimezone(hk).date().isoformat()
+          def slot(row):
+              return tuple(row.get(k) for k in ("venueId","frmId","ssnStartDate","ssnStartTime","ssnEndTime","fatId"))
+          unique = {slot(r) for r in source["feed"]}
+          today = {slot(r) for r in source["feed"] if str(r["relDatetime"])[:10] == day}
+          if (receipt["official"] != source["expected"] or receipt["matched"] != len(unique)
+                  or receipt["unique"] != len(unique) or receipt["hk_release_count"] != len(today)):
+              raise SystemExit("Source and committed database counts differ")
+          proof = {"run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                   "commit":os.environ["GITHUB_SHA"],"acknowledged_at":ack.isoformat(),**receipt}
+          print("SMARTPLAY_RECEIPT " + json.dumps(proof, sort_keys=True))
