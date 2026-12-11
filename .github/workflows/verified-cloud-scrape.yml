@@ -23,6 +23,7 @@ jobs:
         shell: python
         run: |
           import hashlib, http.client, json, os
+          from datetime import datetime, timezone
           from pathlib import Path
           rows = []
           for page in range(1, 51):
@@ -32,12 +33,22 @@ jobs:
                   conn.request("GET", f"{path}?pageNum={page}&pageSize=3000",
                                headers={"Accept": "application/json", "Accept-Language": "zh-HK"})
                   response = conn.getresponse()
+                  media_type = (response.getheader("Content-Type") or "").split(";")[0]
+                  print(f"Official response: page={page} HTTP={response.status} type={media_type!r}", flush=True)
                   if response.status != 200:
                       raise SystemExit(f"Official HTTP {response.status}; no import")
                   payload = json.load(response)
               finally:
                   conn.close()
+              if not isinstance(payload, dict):
+                  raise SystemExit("Official response is not a JSON object; no import")
               data = payload.get("data")
+              message = payload.get("message") or payload.get("msg") or ""
+              summary = {"at": datetime.now(timezone.utc).isoformat(), "page": page,
+                         "code": str(payload.get("code"))[:40], "data_type": type(data).__name__,
+                         "has_list": isinstance(data, dict) and isinstance(data.get("list"), list),
+                         "message": str(message)[:160] if isinstance(message, str) else None}
+              print("OFFICIAL_RESPONSE " + json.dumps(summary, ensure_ascii=True), flush=True)
               if str(payload.get("code")) != "0" or not isinstance(data, dict) or not isinstance(data.get("list"), list):
                   raise SystemExit("Official API did not return a release list; no import")
               if page == 1:
