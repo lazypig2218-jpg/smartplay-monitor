@@ -22,11 +22,10 @@ jobs:
       - name: Read all pages from the public cancellation list
         shell: python
         run: |
-          import hashlib, http.client, json, os
+          import hashlib, http.client, json, os, time
           from datetime import datetime, timezone
           from pathlib import Path
-          rows = []
-          for page in range(1, 51):
+          def read_page(page):
               conn = http.client.HTTPSConnection("www.smartplay.lcsd.gov.hk", timeout=30)
               try:
                   path = "/rest/facility/api/v1/publ/fac-book-release-log/list"
@@ -34,6 +33,7 @@ jobs:
                                headers={"Accept": "application/json", "Accept-Language": "zh-HK"})
                   response = conn.getresponse()
                   media_type = (response.getheader("Content-Type") or "").split(";")[0]
+                  retry_after = response.getheader("Retry-After")
                   print(f"Official response: page={page} HTTP={response.status} type={media_type!r}", flush=True)
                   if response.status != 200:
                       raise SystemExit(f"Official HTTP {response.status}; no import")
@@ -49,6 +49,20 @@ jobs:
                          "has_list": isinstance(data, dict) and isinstance(data.get("list"), list),
                          "message": str(message)[:160] if isinstance(message, str) else None}
               print("OFFICIAL_RESPONSE " + json.dumps(summary, ensure_ascii=True), flush=True)
+              return payload, retry_after
+
+          rows = []
+          for page in range(1, 51):
+              payload, retry_after = read_page(page)
+              # A single retry before pagination starts, only on the service's explicit transient response.
+              message = payload.get("message") or payload.get("msg") or ""
+              if (page == 1 and payload.get("code") == "error" and payload.get("data") is None
+                      and isinstance(message, str) and "please try again later" in message.lower()
+                      and retry_after is None):
+                  print("Official service asked to try later; retrying once in 60 seconds.", flush=True)
+                  time.sleep(60)
+                  payload, _ = read_page(page)
+              data = payload.get("data")
               if str(payload.get("code")) != "0" or not isinstance(data, dict) or not isinstance(data.get("list"), list):
                   raise SystemExit("Official API did not return a release list; no import")
               if page == 1:
